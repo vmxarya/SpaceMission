@@ -1,4 +1,4 @@
-import { int, mysqlEnum, mysqlTable, text, timestamp, varchar } from "drizzle-orm/mysql-core";
+import { int, json, mysqlEnum, mysqlTable, text, timestamp, varchar } from "drizzle-orm/mysql-core";
 
 /**
  * Core user table backing auth flow.
@@ -24,5 +24,23 @@ export const users = mysqlTable("users", {
 
 export type User = typeof users.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;
+
+/**
+ * Persisted Orbital Forge game progress, one row per player.
+ * `state` stores the full GameState object (see lib/game-state.ts) as JSON so the
+ * shape can evolve without a migration for every new field added to the game.
+ */
+export const gameStates = mysqlTable("gameStates", {
+  id: int("id").autoincrement().primaryKey(),
+  /** References users.id. One save slot per player for now. */
+  userId: int("userId").notNull().unique(),
+  /** Full serialized GameState JSON blob. */
+  state: json("state").notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type GameStateRow = typeof gameStates.$inferSelect;
+export type InsertGameStateRow = typeof gameStates.$inferInsert;
 
 // TODO: Add your tables here

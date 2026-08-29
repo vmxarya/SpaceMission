@@ -1,0 +1,128 @@
+diff --git a/app/(tabs)/index.tsx b/app/(tabs)/index.tsx
+index f05633d..47068e1 100644
+--- a/app/(tabs)/index.tsx
++++ b/app/(tabs)/index.tsx
+@@ -4,6 +4,7 @@ import { Animated, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, Vie
+ import { useSafeAreaInsets } from "react-native-safe-area-context";
+ 
+ import { GameScene } from "@/components/game-scene";
++import { useBackgroundMusic } from "@/hooks/use-background-music";
+ import { haptic } from "@/lib/haptics";
+ import {
+   BUILD_DEFINITIONS,
+@@ -42,6 +43,7 @@ const TAB_DATA: Array<{ id: EnvironmentId; title: string; icon: IconName; subtit
+ 
+ export default function OrbitalForgeScreen() {
+   const insets = useSafeAreaInsets();
++  const { isMuted, toggleMute } = useBackgroundMusic();
+   const [game, setGame] = useState<GameState>(initialGameState);
+   const [activeEnvironment, setActiveEnvironment] = useState<EnvironmentId>("pad");
+   const [builderOpen, setBuilderOpen] = useState(false);
+@@ -150,7 +152,7 @@ export default function OrbitalForgeScreen() {
+   return (
+     <View style={styles.screen}>
+       <ScrollView contentContainerStyle={[styles.content, { paddingTop: Math.max(insets.top, 16) + 4, paddingBottom: Math.max(insets.bottom, 14) + 122 }]} showsVerticalScrollIndicator={false}>
+-        <Header game={game} onProfile={() => { haptic.light(); setProfileOpen(true); }} />
++        <Header game={game} onProfile={() => { haptic.light(); setProfileOpen(true); }} isMuted={isMuted} onToggleMute={() => { haptic.light(); toggleMute(); }} />
+         <View style={styles.brandRow}>
+           <View>
+             <Text style={styles.eyebrow}>NOVA PROGRAM</Text>
+@@ -204,7 +206,17 @@ export default function OrbitalForgeScreen() {
+   );
+ }
+ 
+-function Header({ game, onProfile }: { game: GameState; onProfile: () => void }) {
++function Header({
++  game,
++  onProfile,
++  isMuted,
++  onToggleMute,
++}: {
++  game: GameState;
++  onProfile: () => void;
++  isMuted: boolean;
++  onToggleMute: () => void;
++}) {
+   return (
+     <View style={styles.header}>
+       <Pressable accessibilityLabel="Open commander profile" onPress={onProfile} style={({ pressed }) => [styles.profileButton, pressed && styles.pressed]}>
+@@ -220,6 +232,11 @@ function Header({ game, onProfile }: { game: GameState; onProfile: () => void })
+           </View>
+         ))}
+       </View>
++      <Pressable accessibilityLabel={isMuted ? "Unmute music" : "Mute music"} onPress={onToggleMute} style={({ pressed }) => [styles.profileButton, pressed && styles.pressed]}>
++        <View style={styles.profileOrb}>
++          <MaterialIcons name={isMuted ? "volume-off" : "volume-up"} size={20} color="#DDF6FF" />
++        </View>
++      </Pressable>
+     </View>
+   );
+ }
+diff --git a/hooks/use-background-music.ts b/hooks/use-background-music.ts
+new file mode 100644
+index 0000000..f0913e2
+--- /dev/null
++++ b/hooks/use-background-music.ts
+@@ -0,0 +1,62 @@
++import AsyncStorage from "@react-native-async-storage/async-storage";
++import { useAudioPlayer } from "expo-audio";
++import { useEffect, useState } from "react";
++
++const MUTE_STORAGE_KEY = "orbital-forge:music-muted";
++// Kept moderate so it sits behind sound effects (once added) rather than
++// dominating them.
++const PLAYBACK_VOLUME = 0.45;
++
++// Required once, at module scope, so Metro can statically resolve the asset.
++const backgroundMusicSource = require("../assets/audio/background-music.mp3");
++
++/**
++ * Loads and loops the app's background music, remembering the player's mute
++ * preference across sessions. Mount this once in the screen (or root layout)
++ * that should own playback — mounting it twice would play the track twice.
++ */
++export function useBackgroundMusic() {
++  const player = useAudioPlayer(backgroundMusicSource);
++  const [isMuted, setIsMuted] = useState(false);
++  const [isReady, setIsReady] = useState(false);
++
++  // Load the saved mute preference, then start the loop.
++  useEffect(() => {
++    let cancelled = false;
++
++    (async () => {
++      let mutedOnLoad = false;
++      try {
++        mutedOnLoad = (await AsyncStorage.getItem(MUTE_STORAGE_KEY)) === "true";
++      } catch (error) {
++        console.warn("[OrbitalForge] Failed to load music preference:", error);
++      }
++
++      if (cancelled) return;
++
++      setIsMuted(mutedOnLoad);
++      player.loop = true;
++      player.volume = mutedOnLoad ? 0 : PLAYBACK_VOLUME;
++      player.play();
++      setIsReady(true);
++    })();
++
++    return () => {
++      cancelled = true;
++    };
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, []);
++
++  const toggleMute = () => {
++    setIsMuted((current) => {
++      const next = !current;
++      player.volume = next ? 0 : PLAYBACK_VOLUME;
++      AsyncStorage.setItem(MUTE_STORAGE_KEY, String(next)).catch((error) => {
++        console.warn("[OrbitalForge] Failed to save music preference:", error);
++      });
++      return next;
++    });
++  };
++
++  return { isMuted, toggleMute, isReady };
++}

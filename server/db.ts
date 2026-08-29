@@ -1,6 +1,6 @@
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
-import { InsertUser, users } from "../drizzle/schema";
+import { gameStates, InsertUser, users } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 
 let _db: ReturnType<typeof drizzle> | null = null;
@@ -87,6 +87,47 @@ export async function getUserByOpenId(openId: string) {
   const result = await db.select().from(users).where(eq(users.openId, openId)).limit(1);
 
   return result.length > 0 ? result[0] : undefined;
+}
+
+/**
+ * Load a player's saved Orbital Forge progress.
+ * Returns undefined if there's no save yet, or if the database is unavailable
+ * (e.g. running locally without DATABASE_URL set) so callers can fall back
+ * to local device storage instead of crashing.
+ */
+export async function getGameState(userId: number) {
+  const db = await getDb();
+  if (!db) {
+    console.warn("[Database] Cannot get game state: database not available");
+    return undefined;
+  }
+
+  const result = await db.select().from(gameStates).where(eq(gameStates.userId, userId)).limit(1);
+
+  return result.length > 0 ? result[0] : undefined;
+}
+
+/**
+ * Save (insert or overwrite) a player's Orbital Forge progress.
+ * Silently no-ops if the database is unavailable so the game keeps working
+ * off local device storage during local development.
+ */
+export async function saveGameState(userId: number, state: unknown): Promise<void> {
+  const db = await getDb();
+  if (!db) {
+    console.warn("[Database] Cannot save game state: database not available");
+    return;
+  }
+
+  try {
+    await db
+      .insert(gameStates)
+      .values({ userId, state })
+      .onDuplicateKeyUpdate({ set: { state } });
+  } catch (error) {
+    console.error("[Database] Failed to save game state:", error);
+    throw error;
+  }
 }
 
 // TODO: add feature queries here as your schema grows.

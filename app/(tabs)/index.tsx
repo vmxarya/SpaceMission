@@ -1,10 +1,14 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import MaterialIcons from "@expo/vector-icons/MaterialIcons";
 import { useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { Animated, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { GameScene } from "@/components/game-scene";
+import { useAuth } from "@/hooks/use-auth";
+import { useBackgroundMusic } from "@/hooks/use-background-music";
 import { haptic } from "@/lib/haptics";
+import { trpc } from "@/lib/trpc";
 import {
   BUILD_DEFINITIONS,
   CHECKS,
@@ -40,8 +44,17 @@ const TAB_DATA: Array<{ id: EnvironmentId; title: string; icon: IconName; subtit
   { id: "station", title: "Station", icon: "satellite-alt", subtitle: "Establish orbit" },
 ];
 
+// Local device save. Written on every change so progress survives a reload
+// even before (or without) a server sync.
+const LOCAL_SAVE_KEY = "orbital-forge:game-state";
+// How long to wait after the last change before syncing to the server, so we
+// don't fire a network request on every single tap.
+const SERVER_SAVE_DEBOUNCE_MS = 800;
+
 export default function OrbitalForgeScreen() {
   const insets = useSafeAreaInsets();
+  const { isMuted, toggleMute } = useBackgroundMusic();
+  const { isAuthenticated } = useAuth();
   const [game, setGame] = useState<GameState>(initialGameState);
   const [activeEnvironment, setActiveEnvironment] = useState<EnvironmentId>("pad");
   const [builderOpen, setBuilderOpen] = useState(false);
@@ -50,16 +63,68 @@ export default function OrbitalForgeScreen() {
   const [isLaunching, setIsLaunching] = useState(false);
   const [missionOverlay, setMissionOverlay] = useState(false);
   const [toast, setToast] = useState("Welcome, Commander. The Nova program is ready.");
+  const [hydrated, setHydrated] = useState(false);
   const buildProgress = useRef(new Animated.Value(0)).current;
   const buildTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const launchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const serverSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     return () => {
       if (buildTimer.current) clearTimeout(buildTimer.current);
       if (launchTimer.current) clearTimeout(launchTimer.current);
+      if (serverSaveTimer.current) clearTimeout(serverSaveTimer.current);
     };
   }, []);
+
+  // Progress saved to the account on the backend (only fetched once signed in).
+  const gameQuery = trpc.game.get.useQuery(undefined, { enabled: isAuthenticated });
+  const saveMutation = trpc.game.save.useMutation();
+
+  // 1. On first mount, load whatever was last saved to this device so
+  // progress survives a reload even before the server responds.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const cached = await AsyncStorage.getItem(LOCAL_SAVE_KEY);
+        if (cached && !cancelled) {
+          setGame({ ...initialGameState, ...(JSON.parse(cached) as GameState) });
+        }
+      } catch (error) {
+        console.warn("[OrbitalForge] Failed to load local save:", error);
+      } finally {
+        if (!cancelled) setHydrated(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // 2. Once the server responds with this account's save, it's the source of
+  // truth (e.g. progress made on another device) and overrides the local copy.
+  useEffect(() => {
+    if (gameQuery.data) {
+      setGame({ ...initialGameState, ...(gameQuery.data as GameState) });
+    }
+  }, [gameQuery.data]);
+
+  // 3. Persist every change: instantly to the device, and (if signed in) to
+  // the server after a short pause so we're not saving on every single tap.
+  useEffect(() => {
+    if (!hydrated) return;
+    AsyncStorage.setItem(LOCAL_SAVE_KEY, JSON.stringify(game)).catch((error) => {
+      console.warn("[OrbitalForge] Failed to save locally:", error);
+    });
+
+    if (!isAuthenticated) return;
+    if (serverSaveTimer.current) clearTimeout(serverSaveTimer.current);
+    serverSaveTimer.current = setTimeout(() => {
+      saveMutation.mutate(game);
+    }, SERVER_SAVE_DEBOUNCE_MS);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [game, hydrated, isAuthenticated]);
 
   const activeBuildDefinition = activeBuild ? getBuild(activeBuild) : null;
   const activeTasks = useMemo(() => getActiveTasks(game, activeEnvironment), [activeEnvironment, game]);
@@ -150,8 +215,7 @@ export default function OrbitalForgeScreen() {
   return (
     <View style={styles.screen}>
       <ScrollView contentContainerStyle={[styles.content, { paddingTop: Math.max(insets.top, 16) + 4, paddingBottom: Math.max(insets.bottom, 14) + 122 }]} showsVerticalScrollIndicator={false}>
-        <Header game={game} onProfile={() => { haptic.light(); setProfileOpen(true); }} />
-        <View style={styles.brandRow}>
+        <Header game={game} onProfile={() => { haptic.light(); setProfileOpen(true); }} isMuted={isMuted} onToggleMute={() => { haptic.light(); toggleMute(); }} />        <View style={styles.brandRow}>
           <View>
             <Text style={styles.eyebrow}>NOVA PROGRAM</Text>
             <Text style={styles.title}>Orbital Forge</Text>
@@ -204,7 +268,17 @@ export default function OrbitalForgeScreen() {
   );
 }
 
-function Header({ game, onProfile }: { game: GameState; onProfile: () => void }) {
+function Header({
+  game,
+  onProfile,
+  isMuted,
+  onToggleMute,
+}: {
+  game: GameState;
+  onProfile: () => void;
+  isMuted: boolean;
+  onToggleMute: () => void;
+}) {
   return (
     <View style={styles.header}>
       <Pressable accessibilityLabel="Open commander profile" onPress={onProfile} style={({ pressed }) => [styles.profileButton, pressed && styles.pressed]}>
@@ -220,6 +294,11 @@ function Header({ game, onProfile }: { game: GameState; onProfile: () => void })
           </View>
         ))}
       </View>
+      <Pressable accessibilityLabel={isMuted ? "Unmute music" : "Mute music"} onPress={onToggleMute} style={({ pressed }) => [styles.profileButton, pressed && styles.pressed]}>
+        <View style={styles.profileOrb}>
+          <MaterialIcons name={isMuted ? "volume-off" : "volume-up"} size={20} color="#DDF6FF" />
+        </View>
+      </Pressable>
     </View>
   );
 }

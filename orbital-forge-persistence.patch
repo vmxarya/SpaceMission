@@ -1,0 +1,298 @@
+diff --git a/app/(tabs)/index.tsx b/app/(tabs)/index.tsx
+index f05633d..67f9b80 100644
+--- a/app/(tabs)/index.tsx
++++ b/app/(tabs)/index.tsx
+@@ -1,10 +1,13 @@
++import AsyncStorage from "@react-native-async-storage/async-storage";
+ import MaterialIcons from "@expo/vector-icons/MaterialIcons";
+ import { useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
+ import { Animated, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+ import { useSafeAreaInsets } from "react-native-safe-area-context";
+ 
+ import { GameScene } from "@/components/game-scene";
++import { useAuth } from "@/hooks/use-auth";
+ import { haptic } from "@/lib/haptics";
++import { trpc } from "@/lib/trpc";
+ import {
+   BUILD_DEFINITIONS,
+   CHECKS,
+@@ -40,8 +43,16 @@ const TAB_DATA: Array<{ id: EnvironmentId; title: string; icon: IconName; subtit
+   { id: "station", title: "Station", icon: "satellite-alt", subtitle: "Establish orbit" },
+ ];
+ 
++// Local device save. Written on every change so progress survives a reload
++// even before (or without) a server sync.
++const LOCAL_SAVE_KEY = "orbital-forge:game-state";
++// How long to wait after the last change before syncing to the server, so we
++// don't fire a network request on every single tap.
++const SERVER_SAVE_DEBOUNCE_MS = 800;
++
+ export default function OrbitalForgeScreen() {
+   const insets = useSafeAreaInsets();
++  const { isAuthenticated } = useAuth();
+   const [game, setGame] = useState<GameState>(initialGameState);
+   const [activeEnvironment, setActiveEnvironment] = useState<EnvironmentId>("pad");
+   const [builderOpen, setBuilderOpen] = useState(false);
+@@ -50,17 +61,69 @@ export default function OrbitalForgeScreen() {
+   const [isLaunching, setIsLaunching] = useState(false);
+   const [missionOverlay, setMissionOverlay] = useState(false);
+   const [toast, setToast] = useState("Welcome, Commander. The Nova program is ready.");
++  const [hydrated, setHydrated] = useState(false);
+   const buildProgress = useRef(new Animated.Value(0)).current;
+   const buildTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+   const launchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
++  const serverSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+ 
+   useEffect(() => {
+     return () => {
+       if (buildTimer.current) clearTimeout(buildTimer.current);
+       if (launchTimer.current) clearTimeout(launchTimer.current);
++      if (serverSaveTimer.current) clearTimeout(serverSaveTimer.current);
++    };
++  }, []);
++
++  // Progress saved to the account on the backend (only fetched once signed in).
++  const gameQuery = trpc.game.get.useQuery(undefined, { enabled: isAuthenticated });
++  const saveMutation = trpc.game.save.useMutation();
++
++  // 1. On first mount, load whatever was last saved to this device so
++  // progress survives a reload even before the server responds.
++  useEffect(() => {
++    let cancelled = false;
++    (async () => {
++      try {
++        const cached = await AsyncStorage.getItem(LOCAL_SAVE_KEY);
++        if (cached && !cancelled) {
++          setGame({ ...initialGameState, ...(JSON.parse(cached) as GameState) });
++        }
++      } catch (error) {
++        console.warn("[OrbitalForge] Failed to load local save:", error);
++      } finally {
++        if (!cancelled) setHydrated(true);
++      }
++    })();
++    return () => {
++      cancelled = true;
+     };
+   }, []);
+ 
++  // 2. Once the server responds with this account's save, it's the source of
++  // truth (e.g. progress made on another device) and overrides the local copy.
++  useEffect(() => {
++    if (gameQuery.data) {
++      setGame({ ...initialGameState, ...(gameQuery.data as GameState) });
++    }
++  }, [gameQuery.data]);
++
++  // 3. Persist every change: instantly to the device, and (if signed in) to
++  // the server after a short pause so we're not saving on every single tap.
++  useEffect(() => {
++    if (!hydrated) return;
++    AsyncStorage.setItem(LOCAL_SAVE_KEY, JSON.stringify(game)).catch((error) => {
++      console.warn("[OrbitalForge] Failed to save locally:", error);
++    });
++
++    if (!isAuthenticated) return;
++    if (serverSaveTimer.current) clearTimeout(serverSaveTimer.current);
++    serverSaveTimer.current = setTimeout(() => {
++      saveMutation.mutate(game);
++    }, SERVER_SAVE_DEBOUNCE_MS);
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, [game, hydrated, isAuthenticated]);
++
+   const activeBuildDefinition = activeBuild ? getBuild(activeBuild) : null;
+   const activeTasks = useMemo(() => getActiveTasks(game, activeEnvironment), [activeEnvironment, game]);
+   const completedBuilds = BUILD_DEFINITIONS.filter((build) => game.built[build.id]).length;
+diff --git a/drizzle/0001_good_doctor_strange.sql b/drizzle/0001_good_doctor_strange.sql
+new file mode 100644
+index 0000000..47da185
+--- /dev/null
++++ b/drizzle/0001_good_doctor_strange.sql
+@@ -0,0 +1,9 @@
++CREATE TABLE `gameStates` (
++	`id` int AUTO_INCREMENT NOT NULL,
++	`userId` int NOT NULL,
++	`state` json NOT NULL,
++	`createdAt` timestamp NOT NULL DEFAULT (now()),
++	`updatedAt` timestamp NOT NULL DEFAULT (now()) ON UPDATE CURRENT_TIMESTAMP,
++	CONSTRAINT `gameStates_id` PRIMARY KEY(`id`),
++	CONSTRAINT `gameStates_userId_unique` UNIQUE(`userId`)
++);
+diff --git a/drizzle/meta/_journal.json b/drizzle/meta/_journal.json
+index 156cd43..229d15d 100644
+--- a/drizzle/meta/_journal.json
++++ b/drizzle/meta/_journal.json
+@@ -8,6 +8,13 @@
+       "when": 1763372440610,
+       "tag": "0000_elite_eternals",
+       "breakpoints": true
++    },
++    {
++      "idx": 1,
++      "version": "5",
++      "when": 1787974258793,
++      "tag": "0001_good_doctor_strange",
++      "breakpoints": true
+     }
+   ]
+-}
++}
+\ No newline at end of file
+diff --git a/drizzle/schema.ts b/drizzle/schema.ts
+index 053af83..1dfcb98 100644
+--- a/drizzle/schema.ts
++++ b/drizzle/schema.ts
+@@ -1,4 +1,4 @@
+-import { int, mysqlEnum, mysqlTable, text, timestamp, varchar } from "drizzle-orm/mysql-core";
++import { int, json, mysqlEnum, mysqlTable, text, timestamp, varchar } from "drizzle-orm/mysql-core";
+ 
+ /**
+  * Core user table backing auth flow.
+@@ -25,4 +25,22 @@ export const users = mysqlTable("users", {
+ export type User = typeof users.$inferSelect;
+ export type InsertUser = typeof users.$inferInsert;
+ 
++/**
++ * Persisted Orbital Forge game progress, one row per player.
++ * `state` stores the full GameState object (see lib/game-state.ts) as JSON so the
++ * shape can evolve without a migration for every new field added to the game.
++ */
++export const gameStates = mysqlTable("gameStates", {
++  id: int("id").autoincrement().primaryKey(),
++  /** References users.id. One save slot per player for now. */
++  userId: int("userId").notNull().unique(),
++  /** Full serialized GameState JSON blob. */
++  state: json("state").notNull(),
++  createdAt: timestamp("createdAt").defaultNow().notNull(),
++  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
++});
++
++export type GameStateRow = typeof gameStates.$inferSelect;
++export type InsertGameStateRow = typeof gameStates.$inferInsert;
++
+ // TODO: Add your tables here
+diff --git a/server/db.ts b/server/db.ts
+index 37076d6..87fe331 100644
+--- a/server/db.ts
++++ b/server/db.ts
+@@ -1,6 +1,6 @@
+ import { eq } from "drizzle-orm";
+ import { drizzle } from "drizzle-orm/mysql2";
+-import { InsertUser, users } from "../drizzle/schema";
++import { gameStates, InsertUser, users } from "../drizzle/schema";
+ import { ENV } from "./_core/env";
+ 
+ let _db: ReturnType<typeof drizzle> | null = null;
+@@ -89,4 +89,45 @@ export async function getUserByOpenId(openId: string) {
+   return result.length > 0 ? result[0] : undefined;
+ }
+ 
++/**
++ * Load a player's saved Orbital Forge progress.
++ * Returns undefined if there's no save yet, or if the database is unavailable
++ * (e.g. running locally without DATABASE_URL set) so callers can fall back
++ * to local device storage instead of crashing.
++ */
++export async function getGameState(userId: number) {
++  const db = await getDb();
++  if (!db) {
++    console.warn("[Database] Cannot get game state: database not available");
++    return undefined;
++  }
++
++  const result = await db.select().from(gameStates).where(eq(gameStates.userId, userId)).limit(1);
++
++  return result.length > 0 ? result[0] : undefined;
++}
++
++/**
++ * Save (insert or overwrite) a player's Orbital Forge progress.
++ * Silently no-ops if the database is unavailable so the game keeps working
++ * off local device storage during local development.
++ */
++export async function saveGameState(userId: number, state: unknown): Promise<void> {
++  const db = await getDb();
++  if (!db) {
++    console.warn("[Database] Cannot save game state: database not available");
++    return;
++  }
++
++  try {
++    await db
++      .insert(gameStates)
++      .values({ userId, state })
++      .onDuplicateKeyUpdate({ set: { state } });
++  } catch (error) {
++    console.error("[Database] Failed to save game state:", error);
++    throw error;
++  }
++}
++
+ // TODO: add feature queries here as your schema grows.
+diff --git a/server/gameRouter.ts b/server/gameRouter.ts
+new file mode 100644
+index 0000000..7a7ab34
+--- /dev/null
++++ b/server/gameRouter.ts
+@@ -0,0 +1,41 @@
++import { z } from "zod";
++import { getGameState, saveGameState } from "./db";
++import { protectedProcedure, router } from "./_core/trpc";
++
++// Mirrors GameState in lib/game-state.ts. Kept loose (numbers/booleans) so the
++// client's richer types stay the single source of truth for game logic; this
++// schema exists only to validate the shape of what gets persisted.
++const gameStateSchema = z.object({
++  inventory: z.object({
++    water: z.number(),
++    iron: z.number(),
++    fabric: z.number(),
++  }),
++  built: z.record(z.string(), z.boolean()),
++  checks: z.record(z.string(), z.boolean()),
++  credits: z.number(),
++  launchAuthorized: z.boolean(),
++  launchComplete: z.boolean(),
++  stationOnline: z.boolean(),
++});
++
++export const gameRouter = router({
++  /**
++   * Load the signed-in player's saved progress. Returns null if they have no
++   * save yet (new player) so the client can fall back to initialGameState.
++   */
++  get: protectedProcedure.query(async ({ ctx }) => {
++    const row = await getGameState(ctx.user.id);
++    return row ? row.state : null;
++  }),
++
++  /**
++   * Save the signed-in player's current progress. Called after meaningful
++   * actions (loot, build complete, check complete, launch, station deploy)
++   * rather than on every render.
++   */
++  save: protectedProcedure.input(gameStateSchema).mutation(async ({ ctx, input }) => {
++    await saveGameState(ctx.user.id, input);
++    return { success: true } as const;
++  }),
++});
+diff --git a/server/routers.ts b/server/routers.ts
+index b598b34..12f0ab8 100644
+--- a/server/routers.ts
++++ b/server/routers.ts
+@@ -2,6 +2,7 @@ import { COOKIE_NAME } from "../shared/const.js";
+ import { getSessionCookieOptions } from "./_core/cookies";
+ import { systemRouter } from "./_core/systemRouter";
+ import { publicProcedure, router } from "./_core/trpc";
++import { gameRouter } from "./gameRouter";
+ 
+ export const appRouter = router({
+   // if you need to use socket.io, read and register route in server/_core/index.ts, all api should start with '/api/' so that the gateway can route correctly
+@@ -16,6 +17,7 @@ export const appRouter = router({
+       } as const;
+     }),
+   }),
++  game: gameRouter,
+ 
+   // TODO: add feature routers here, e.g.
+   // todo: router({
